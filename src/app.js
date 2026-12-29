@@ -42,6 +42,7 @@ const parseEnvInt = (name, fallback, min, max) => {
 const productionFrontendOrigins = [
   "https://qonoqbaggage.uz",
   "https://www.qonoqbaggage.uz",
+  "https://baggage-room.vercel.app",
 ];
 
 const allowedOrigins = [
