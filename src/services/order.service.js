@@ -931,6 +931,7 @@ const createOrder = async (user, body, { idempotencyKey } = {}) => {
   // Telegram is an external best-effort side effect. It must not keep the
   // order response open for up to the provider timeout.
   markAnalyticsMutation(created);
+  require('../jobs/financialOutbox.job').wakeFinancialOutbox();
   void sendNewOrderTelegram(created, { userId: user.id });
   // NEW_ORDER Sheets delivery is durable and retried from FinancialOutbox, inserted within the order transaction.
   timer.end({ ok: true, outcome: "created", warnings: warnings.length });
