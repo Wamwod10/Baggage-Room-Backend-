@@ -72,15 +72,21 @@ const deliver = async (entry, tx) => {
   await tx.auditLog.create({ data: { branchId: current.branchId, entityType: 'FinancialRequest', entityId: current.id,
     action: 'FINANCIAL_TELEGRAM_DELIVERED', description: entry.action } });
 };
-const flushOne = () => prisma.$transaction(async (tx) => {
+const flushOne = (lane = 'all') => prisma.$transaction(async (tx) => {
   const rows = await tx.$queryRaw`SELECT * FROM "FinancialOutbox" WHERE "deliveredAt" IS NULL AND "availableAt" <= NOW()
+    AND (${lane} = 'all' OR
+      (${lane} = 'sheets' AND "action" IN ('PAYMENT_SHEETS', 'SHEETS_FINANCIAL')) OR
+      (${lane} = 'telegram' AND "action" NOT IN ('PAYMENT_SHEETS', 'SHEETS_FINANCIAL')))
     ORDER BY CASE WHEN "attempts" = 0 THEN 0 ELSE 1 END, "availableAt", "createdAt"
     LIMIT 1 FOR UPDATE SKIP LOCKED`;
   const entry = rows[0];
   if (!entry) return false;
   try {
+    const startedAt = Date.now();
     await deliver(entry, tx);
-    await tx.financialOutbox.update({ where: { id: entry.id }, data: { deliveredAt: new Date(), lastError: null } });
+    const deliveredAt = new Date();
+    await tx.financialOutbox.update({ where: { id: entry.id }, data: { deliveredAt, lastError: null } });
+    logger.info('Financial delivery timing', { action: entry.action, queueMs: Math.max(0, startedAt - new Date(entry.createdAt).getTime()), providerMs: deliveredAt.getTime() - startedAt });
   } catch (error) {
     const request = entry.requestId ? await tx.financialRequest.findUnique({ where: { id: entry.requestId }, select: { branchId: true } }) : null;
     const reason = error.deliveryCode || 'DELIVERY_FAILED';
@@ -98,32 +104,59 @@ const flushOne = () => prisma.$transaction(async (tx) => {
   }
   return true;
 }, { timeout: 30000 });
+// A single worker per lane preserves Sheets serialization while preventing
+// Google network calls from delaying Telegram financial approvals.
+const createLaneWorker = (run, idleMs, onError = () => {}) => {
+  let stopped = false;
+  let running = false;
+  let wakeRequested = false;
+  let timer = null;
+  const schedule = (delay) => {
+    if (stopped) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(async () => {
+      timer = null;
+      if (stopped) return;
+      running = true;
+      wakeRequested = false;
+      let processed = false;
+      try { processed = await run(); }
+      catch (error) { onError(error); }
+      finally {
+        running = false;
+        schedule(processed || wakeRequested ? 0 : idleMs);
+      }
+    }, delay);
+    timer.unref?.();
+  };
+  schedule(0);
+  return {
+    wake() {
+      if (stopped) return;
+      if (running) wakeRequested = true;
+      else schedule(0);
+    },
+    stop() {
+      stopped = true;
+      if (timer !== null) clearTimeout(timer);
+      timer = null;
+    },
+  };
+};
+
+let workers = null;
+const wakeFinancialOutbox = () => workers?.forEach((worker) => worker.wake());
 const startFinancialOutboxJob = () => {
   if (process.env.FINANCE_OUTBOX_ENABLED !== 'true') {
     logger.warn('Financial outbox is disabled; queued Sheets events will NOT be delivered');
     return { stop() {} };
   }
-  // One serial worker avoids exceeding the Google Apps Script global lock.
-  // Drain ready entries without an artificial five-second gap; wake quickly
-  // for new orders when the queue is empty. Database rows remain durable.
-  let stopped = false;
-  let timer = null;
-  const schedule = (delayMs) => {
-    if (stopped) return;
-    timer = setTimeout(async () => {
-      timer = null;
-      if (stopped) return;
-      let processed = false;
-      try {
-        processed = await flushOne();
-      } catch (error) {
-        logger.warn('Financial outbox worker error', { message: error.message });
-      }
-      schedule(processed ? 150 : 1000);
-    }, delayMs);
-    timer.unref();
-  };
-  schedule(100);
-  return { stop: () => { stopped = true; if (timer) clearTimeout(timer); } };
+  const reportError = (error) => logger.warn('Financial outbox worker error', { message: error.message });
+  const active = [
+    createLaneWorker(() => flushOne('sheets'), 1000, reportError),
+    createLaneWorker(() => flushOne('telegram'), 2000, reportError),
+  ];
+  workers = active;
+  return { stop() { active.forEach((worker) => worker.stop()); if (workers === active) workers = null; } };
 };
-module.exports = { startFinancialOutboxJob, flushOne, message, keyboard };
+module.exports = { startFinancialOutboxJob, wakeFinancialOutbox, createLaneWorker, flushOne, message, keyboard };

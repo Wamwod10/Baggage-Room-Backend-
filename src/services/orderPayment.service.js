@@ -43,6 +43,7 @@ const pay = async (user, orderId, body, key) => {
     return movement;
   });
   markAnalyticsMutation(result);
+  require('../jobs/financialOutbox.job').wakeFinancialOutbox();
   return result;
 };
 module.exports = { pay };

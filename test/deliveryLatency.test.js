@@ -30,3 +30,30 @@ test('Sheets still rejects a different month, branch or spreadsheet',()=>{
     assert.throws(()=>sheets._internals.validateWebhookResult(payload,makeResponse(overrides)));
   }
 });
+
+test('outbox wake drains without overlapping and stop prevents new runs', async () => {
+  const { createLaneWorker } = require('../src/jobs/financialOutbox.job');
+  let runs = 0, running = 0, peak = 0;
+  let release, secondDone;
+  const firstStarted = new Promise(resolve => { release = { started: resolve }; });
+  const firstGate = new Promise(resolve => { release.finish = resolve; });
+  const second = new Promise(resolve => { secondDone = resolve; });
+  const worker = createLaneWorker(async () => {
+    runs++; running++; peak = Math.max(peak, running);
+    if (runs === 1) { release.started(); await firstGate; }
+    running--;
+    if (runs === 2) secondDone();
+    return false;
+  }, 10000);
+  const keepAlive = setInterval(() => {}, 50);
+  try {
+    await firstStarted;
+    worker.wake(); worker.wake();
+    release.finish();
+    await second;
+    worker.stop(); worker.wake();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    assert.equal(runs, 2);
+    assert.equal(peak, 1);
+  } finally { worker.stop(); clearInterval(keepAlive); }
+});

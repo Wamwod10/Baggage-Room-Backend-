@@ -106,6 +106,7 @@ const createRequest = async (user, orderId, body, key) => {
     return request;
   });
   markAnalyticsMutation(result);
+  require('../jobs/financialOutbox.job').wakeFinancialOutbox();
   return result;
 };
 const decide = async (id, decision, telegramUserId, telegramContext) => {
@@ -147,6 +148,7 @@ const decide = async (id, decision, telegramUserId, telegramContext) => {
     return updated;
   });
   markAnalyticsMutation(result);
+  require('../jobs/financialOutbox.job').wakeFinancialOutbox();
   return result;
 };
 const executeMovement = async (tx, request, userId) => {
@@ -215,6 +217,7 @@ const payout = async (user, id, body, key = `refund-payout:${id}`) => {
     return updated;
   });
   markAnalyticsMutation(result);
+  require('../jobs/financialOutbox.job').wakeFinancialOutbox();
   return result;
 };
 const list = async (user, orderId) => {
